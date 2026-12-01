@@ -1,0 +1,377 @@
+//@version=6
+// ============================================================================
+//  Atlas PVP Levels
+//  Уровни POC / VAH / VAL по периодам тем же алгоритмом, что в
+//  «Атлас паттернов 3» (atlas_pattern_editor_v3.html).
+//
+//  Отрисовка — plot() со ступенчатой линией. Такие значения TradingView
+//  привязывает к барам, поэтому они не отрываются от графика при прокрутке,
+//  смене масштаба и подгрузке истории (в отличие от line.new()).
+//
+//  Скорость:
+//   • профиль накапливается инкрементально: объём нового бара сразу
+//     раскладывается по строкам;
+//   • полный пересбор строк идёт только когда меняется сетка (Row Size или
+//     база цены), то есть несколько раз за период, а не на каждом баре;
+//   • глубина расчёта ограничена полем «Глубина расчёта» — старые бары
+//     пропускаются, иначе скрипт упирается в лимит 40 секунд.
+//
+//  Как считается:
+//   • период задаётся штатным полем TradingView (1H, 4H, 1D, 1W, 1M, Chart);
+//   • младший ТФ берётся через request.security_lower_tf; если он не дал
+//     объёма — используется OHLCV самого бара графика;
+//   • объём бара раскладывается по строкам пропорционально перекрытию
+//     диапазона бара со строкой (как в volume profile TradingView);
+//   • Row Size: Number of Rows или Ticks per Row;
+//   • Value Area: расширение от POC одиночными строками до VA%;
+//   • POC — центр строки с максимальным объёмом, VAH/VAL — границы зоны.
+//
+//  Профиль считается по текущему периоду и уточняется по мере поступления
+//  баров — как PVP. На последнем баре периода ступенька равна финальному
+//  значению периода.
+//
+//  Перенос в Атлас: группа «Экспорт в Атлас» → на последнем баре в Pine Logs
+//  пишутся строки time;POC;VAH;VAL по закрытым периодам. Их вставляют в
+//  Атлас: «Профиль объёма» → «Уровни из TradingView — CSV».
+// ============================================================================
+
+indicator("Atlas PVP Levels", overlay=true, max_bars_back=5000, max_lines_count=500)
+
+// ------------------------------ Входные данные ------------------------------
+periodIn = input.timeframe("60", "Период (как Period в PVP)", group="Период (как Period в PVP)")
+followChartIn = input.bool(false, "Период = таймфрейм графика", group="Период (как Period в PVP)", tooltip="Включите, чтобы не менять период вручную при переключении таймфрейма графика.")
+
+rowModeIn = input.string("Number of Rows", "Раскладка строк", options=["Number of Rows", "Ticks per Row"], group="Строки профиля")
+rowsIn    = input.int(24, "Number of Rows", minval=4, maxval=200, group="Строки профиля")
+tprIn     = input.int(1, "Ticks per Row", minval=1, maxval=1000, group="Строки профиля")
+tickIn    = input.float(0.0, "Тик цены (0 = из символа)", minval=0, step=0.0001, group="Строки профиля")
+
+vaIn = input.float(70.0, "Value Area, %", minval=50, maxval=95, step=1, group="Value Area")
+
+ltIn = input.string("1", "Младший ТФ, мин", options=["1", "5", "15", "30", "60"], group="Младший ТФ (точность профиля)")
+
+showTblIn = input.bool(true, "Таблица уровней", group="Отображение")
+showMarkIn = input.bool(false, "Метки начала периода (проверка привязки)", group="Отображение")
+drawModeIn = input.string("Плоские линии", "Отрисовка уровней", options=["Плоские линии", "Кривая по барам", "Только полосы на барах"], group="Отображение")
+colPoc    = input.color(#ffb74d, "POC", group="Отображение")
+
+showBarPocIn  = input.bool(true, "Полосы POC на барах", group="Полосы POC")
+barPocLenIn   = input.float(0.9, "Длина полосы, доля бара", minval=0.2, maxval=1.0, step=0.05, group="Полосы POC")
+barPocDepthIn = input.int(300, "Сколько баров рисовать", minval=20, maxval=450, step=10, group="Полосы POC", tooltip="Полосы — объекты графика, лимит TradingView 500 линий на скрипт.")
+
+depthIn = input.int(5000, "Глубина расчёта, баров", minval=300, maxval=20000, step=100, group="Скорость", tooltip="Сколько последних баров обсчитывать. Больше — дальше история, но выше риск упереться в лимит 40 секунд.")
+
+exportLogIn = input.bool(false, "Выгрузить уровни в Pine Logs", group="Экспорт в Атлас", tooltip="Включите — на последнем баре в журнал Pine Logs попадут строки time;POC;VAH;VAL по закрытым периодам. Скопируйте их в Атлас: Профиль объёма → «Уровни из TradingView».")
+exportCntIn = input.int(200, "Сколько периодов выгружать", minval=10, maxval=500, step=10, group="Экспорт в Атлас")
+
+float tick = tickIn > 0 ? tickIn : syminfo.mintick
+
+// ------------------------------ Период --------------------------------------
+string periodStr = followChartIn ? timeframe.period : periodIn
+newPeriod = timeframe.change(periodStr)
+bool active = bar_index >= last_bar_index - depthIn
+bool startCalc = bar_index == last_bar_index - depthIn
+
+// ------------------------------ Состояние -----------------------------------
+// Бары текущего периода (нужны для пересбора при смене сетки).
+var array<float> bLo = array.new<float>()
+var array<float> bHi = array.new<float>()
+var array<float> bV  = array.new<float>()
+
+// Накопленный профиль по строкам и текущая сетка.
+var array<float> rowV = array.new<float>()
+var int   gBaseTick = 0
+var int   gTpr      = 1
+var int   gBins     = 0
+
+// Диапазон периода.
+var float perLow  = na
+var float perHigh = na
+
+// Буферы добавления текущего бара (младший ТФ или сам бар).
+var array<float> addL = array.new<float>()
+var array<float> addH = array.new<float>()
+var array<float> addV = array.new<float>()
+
+// Отрисовка уровней линиями: начало текущего периода и его линия POC.
+var int  pStartBar  = na
+var int  pStartTime = na
+var line lnPoc      = na
+
+// Уровни закрытых периодов для выгрузки в Атлас (time;POC;VAH;VAL).
+var array<int>   exT   = array.new<int>()
+var array<float> exPoc = array.new<float>()
+var array<float> exVah = array.new<float>()
+var array<float> exVal = array.new<float>()
+// Финальные значения текущего периода и время его начала.
+var float curPoc   = na
+var float curVah   = na
+var float curVal   = na
+var int   curStart = na
+
+// Младший ТФ: если выбранный не ниже графика, берём ближайший нижний.
+int chartSec = timeframe.in_seconds(timeframe.period)
+int ltSec    = timeframe.in_seconds(ltIn)
+string tfLt  = ltSec < chartSec ? ltIn : (chartSec > 60 ? "1" : "1S")
+[ltO, ltH, ltL, ltC, ltV] = request.security_lower_tf(syminfo.tickerid, tfLt, [open, high, low, close, volume])
+
+// Раскладка одного бара по строкам указанной сетки (пропорционально перекрытию).
+spreadInto(array<float> dst, float l, float h, float v) =>
+    int bins = array.size(dst)
+    if bins > 0 and not na(v) and v > 0 and not na(l) and not na(h)
+        float binH  = gTpr * tick
+        float baseP = gBaseTick * tick
+        if binH > 0
+            int a = int(math.max(0.0, math.floor((l - baseP) / binH)))
+            int b = int(math.min(bins - 1.0, math.floor((h - baseP) / binH)))
+            if b >= a
+                if h > l
+                    float wsum = 0.0
+                    for j = a to b
+                        wsum += math.max(0.0, math.min(h, baseP + (j + 1) * binH) - math.max(l, baseP + j * binH))
+                    if wsum > 0
+                        for j = a to b
+                            float w = math.max(0.0, math.min(h, baseP + (j + 1) * binH) - math.max(l, baseP + j * binH))
+                            if w > 0
+                                array.set(dst, j, array.get(dst, j) + v * w / wsum)
+                    else
+                        int jm = int(math.min(bins - 1.0, math.max(0.0, math.round(((l + h) / 2 - baseP) / binH))))
+                        array.set(dst, jm, array.get(dst, jm) + v)
+                else
+                    int jm = int(math.min(bins - 1.0, math.max(0.0, math.round(((l + h) / 2 - baseP) / binH))))
+                    array.set(dst, jm, array.get(dst, jm) + v)
+
+// ------------------------------ Сброс периода -------------------------------
+if active and (newPeriod or startCalc)
+    // Закрылся предыдущий период — запоминаем его уровни для экспорта.
+    if not na(curPoc) and not na(curStart)
+        array.push(exT, curStart)
+        array.push(exPoc, curPoc)
+        array.push(exVah, curVah)
+        array.push(exVal, curVal)
+        if array.size(exT) > 1000
+            array.shift(exT)
+            array.shift(exPoc)
+            array.shift(exVah)
+            array.shift(exVal)
+    // Линия закрывшегося периода остаётся на графике как есть —
+    // просто перестаём её обновлять.
+    lnPoc := na
+    pStartBar := bar_index
+    pStartTime := time
+    array.clear(bLo)
+    array.clear(bHi)
+    array.clear(bV)
+    array.clear(rowV)
+    gBins     := 0
+    gBaseTick := 0
+    gTpr      := 1
+    perLow    := na
+    perHigh   := na
+
+// Первый обсчитываемый бар может быть не началом периода.
+if active and na(pStartBar)
+    pStartBar := bar_index
+    pStartTime := time
+
+// ------------------------------ Сбор объёма ---------------------------------
+float pocP = na
+float vahP = na
+float valP = na
+
+if active
+    array.clear(addL)
+    array.clear(addH)
+    array.clear(addV)
+
+    int nb = array.size(ltH)
+    if nb > 0
+        for i = 0 to nb - 1
+            float bl = array.get(ltL, i)
+            float bh = array.get(ltH, i)
+            float bv = array.get(ltV, i)
+            if not na(bv) and bv > 0 and not na(bl) and not na(bh)
+                array.push(addL, bl)
+                array.push(addH, bh)
+                array.push(addV, bv)
+
+    // Младший ТФ не дал объёма — берём OHLCV самого бара графика.
+    if array.size(addV) == 0
+        if not na(volume) and volume > 0
+            array.push(addL, low)
+            array.push(addH, high)
+            array.push(addV, volume)
+
+    int nAdd = array.size(addV)
+    if nAdd > 0
+        // Запоминаем бары периода и расширяем диапазон.
+        for i = 0 to nAdd - 1
+            float bl = array.get(addL, i)
+            float bh = array.get(addH, i)
+            float bv = array.get(addV, i)
+            array.push(bLo, bl)
+            array.push(bHi, bh)
+            array.push(bV, bv)
+            perLow  := na(perLow)  ? bl : math.min(perLow, bl)
+            perHigh := na(perHigh) ? bh : math.max(perHigh, bh)
+
+        // Желаемая сетка на текущий диапазон периода.
+        int baseTick  = int(math.floor(perLow / tick + 1e-6))
+        int topTick   = int(math.ceil(perHigh / tick - 1e-6))
+        int spanTicks = topTick - baseTick
+        if spanTicks < 1
+            spanTicks := 1
+
+        int tpr = tprIn
+        if rowModeIn == "Number of Rows"
+            float spanF = spanTicks
+            int dn = int(math.max(1.0, math.floor(spanF / rowsIn)))
+            int up = int(math.max(1.0, math.ceil(spanF / rowsIn)))
+            int rowsD = int(math.ceil(spanF / dn))
+            int rowsU = int(math.ceil(spanF / up))
+            tpr := math.abs(rowsD - rowsIn) <= math.abs(rowsU - rowsIn) ? dn : up
+
+        int bins = int(math.max(1.0, math.ceil(spanTicks / tpr)))
+        bins := int(math.min(bins, 5000))
+
+        // Сетка изменилась — пересобираем строки из сохранённых баров,
+        // иначе просто добавляем новые бары.
+        bool rebuild = bins != gBins or baseTick != gBaseTick or tpr != gTpr
+        if rebuild
+            gBaseTick := baseTick
+            gTpr      := tpr
+            gBins     := bins
+            rowV := array.new<float>(bins, 0.0)
+            for i = 0 to array.size(bV) - 1
+                spreadInto(rowV, array.get(bLo, i), array.get(bHi, i), array.get(bV, i))
+        else
+            for i = 0 to nAdd - 1
+                spreadInto(rowV, array.get(addL, i), array.get(addH, i), array.get(addV, i))
+
+// ------------------------------ Расчёт уровней ------------------------------
+int rowCount = array.size(rowV)
+if active and rowCount > 0
+    float total = 0.0
+    for r = 0 to rowCount - 1
+        total += array.get(rowV, r)
+
+    if total > 0
+        int poc = 0
+        if rowCount > 1
+            for r = 1 to rowCount - 1
+                if array.get(rowV, r) > array.get(rowV, poc)
+                    poc := r
+
+        float need = total * vaIn / 100.0
+        array<bool> inVA = array.new<bool>(rowCount, false)
+        array.set(inVA, poc, true)
+        float acc = array.get(rowV, poc)
+        int u = poc + 1
+        int d = poc - 1
+        while acc < need and (u < rowCount or d >= 0)
+            bool takeUp = false
+            if d < 0
+                takeUp := true
+            else if u >= rowCount
+                takeUp := false
+            else
+                takeUp := array.get(rowV, u) >= array.get(rowV, d)
+            if takeUp
+                array.set(inVA, u, true)
+                acc += array.get(rowV, u)
+                u += 1
+            else
+                array.set(inVA, d, true)
+                acc += array.get(rowV, d)
+                d -= 1
+
+        int vmin = rowCount - 1
+        int vmax = 0
+        for r = 0 to rowCount - 1
+            if array.get(inVA, r)
+                if r < vmin
+                    vmin := r
+                if r > vmax
+                    vmax := r
+
+        float basePrice = gBaseTick * tick
+        float binH = gTpr * tick
+        pocP := basePrice + (poc + 0.5) * binH
+        valP := basePrice + vmin * binH
+        vahP := basePrice + (vmax + 1) * binH
+
+// Финальные значения периода — на случай закрытия на следующем баре.
+if active and not na(pocP)
+    curPoc   := pocP
+    curVah   := vahP
+    curVal   := valP
+    curStart := pStartTime
+
+// ------------------------------ Полосы POC на барах -------------------------
+// Короткая горизонтальная полоса на POC каждого бара — вид PVP по барам.
+if active and showBarPocIn and gBins > 0 and array.size(addV) > 0 and bar_index > last_bar_index - barPocDepthIn
+    array<float> barV = array.new<float>(gBins, 0.0)
+    for i = 0 to array.size(addV) - 1
+        spreadInto(barV, array.get(addL, i), array.get(addH, i), array.get(addV, i))
+
+    int bp = 0
+    if gBins > 1
+        for r = 1 to gBins - 1
+            if array.get(barV, r) > array.get(barV, bp)
+                bp := r
+
+    float barPocP = gBaseTick * tick + (bp + 0.5) * gTpr * tick
+    float tfMs  = timeframe.in_seconds(timeframe.period) * 1000
+    float ctr   = time + tfMs / 2
+    float half  = barPocLenIn * tfMs / 2
+    line.new(int(ctr - half), barPocP, int(ctr + half), barPocP, xloc=xloc.bar_time, color=colPoc, width=2)
+
+// ------------------------------ Отрисовка -----------------------------------
+bool flatMode  = drawModeIn == "Плоские линии"
+bool curveMode = drawModeIn == "Кривая по барам"
+
+// Плоский POC на период: линия идёт от первого бара периода до текущего.
+// Значение обновляется по мере расчёта, поэтому отрезок остаётся ровным,
+// а на закрытии периода фиксируется.
+if active and flatMode and not na(pocP) and not na(pStartBar)
+    // Если период равен таймфрейму графика, он занимает один бар —
+    // тянем отрезок на бар вправо, иначе он нулевой длины и не виден.
+    int xEnd = int(math.max(bar_index, pStartBar + 1))
+    if na(lnPoc)
+        lnPoc := line.new(pStartBar, pocP, xEnd, pocP, xloc=xloc.bar_index, color=colPoc, width=2)
+    else
+        line.set_y1(lnPoc, pocP)
+        line.set_y2(lnPoc, pocP)
+        line.set_x2(lnPoc, xEnd)
+
+plot(curveMode ? pocP : na, "POC", color=colPoc, linewidth=2, style=plot.style_stepline)
+
+// Маркер начала периода: если треугольники двигаются с барами, а линия нет —
+// на графике осталась старая копия индикатора или объекты от прежней версии.
+plotchar(showMarkIn and newPeriod ? 1 : na, "Начало периода", "▲", location.bottom, size=size.tiny, color=color.new(#90a4ae, 20))
+
+// ------------------------------ Таблица уровней -----------------------------
+var table tbl = table.new(position.top_right, 2, 4, border_width=1)
+if barstate.islast and showTblIn
+    color hdr = color.new(color.black, 20)
+    table.cell(tbl, 0, 0, "Atlas PVP", text_color=color.white, bgcolor=hdr)
+    table.cell(tbl, 1, 0, periodStr, text_color=color.white, bgcolor=hdr)
+    table.cell(tbl, 0, 1, "POC", text_color=colPoc, bgcolor=hdr)
+    table.cell(tbl, 1, 1, na(pocP) ? "—" : str.tostring(pocP, format.mintick), text_color=colPoc, bgcolor=hdr)
+    table.cell(tbl, 0, 2, "VAH", text_color=#4fc3f7, bgcolor=hdr)
+    table.cell(tbl, 1, 2, na(vahP) ? "—" : str.tostring(vahP, format.mintick), text_color=#4fc3f7, bgcolor=hdr)
+    table.cell(tbl, 0, 3, "VAL", text_color=#7e57c2, bgcolor=hdr)
+    table.cell(tbl, 1, 3, na(valP) ? "—" : str.tostring(valP, format.mintick), text_color=#7e57c2, bgcolor=hdr)
+
+// ------------------------------ Экспорт в Атлас ------------------------------
+// По закрытым периодам пишем в Pine Logs строки time;POC;VAH;VAL.
+// time — Unix-время (мс) начала периода: Атлас сопоставит его с барами.
+var bool expDone = false
+if barstate.islast and exportLogIn and not expDone
+    expDone := true
+    int nExp = array.size(exT)
+    if nExp > 0
+        int fromExp = int(math.max(0, nExp - exportCntIn))
+        log.info("time;POC;VAH;VAL")
+        for i = fromExp to nExp - 1
+            log.info(str.tostring(array.get(exT, i)) + ";" + str.tostring(array.get(exPoc, i), format.mintick) + ";" + str.tostring(array.get(exVah, i), format.mintick) + ";" + str.tostring(array.get(exVal, i), format.mintick))

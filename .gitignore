@@ -1,0 +1,23 @@
+# OS и редакторы
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.tmp
+~$*
+
+# Личные выгрузки: JSON-бэкап библиотеки и сгенерированные данные
+atlas_backup_*.json
+*_data.csv
+*_data.json
+*_window.csv
+*_window.json
+
+# Случайные копии
+*.bak
+*.orig
+
+# Метаданные резервной копии (создаёт backup.ps1)
+SHA256SUMS.csv
+backup-info.txt

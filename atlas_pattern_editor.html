@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Атлас паттернов — редактор схемы</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,Helvetica,sans-serif;background:#eef1f5;color:#1c2733;display:flex;height:100vh}
+#side{width:340px;min-width:340px;overflow:auto;padding:12px;background:#fff;border-right:1px solid #cfd6de}
+#main{flex:1;overflow:auto;padding:12px}
+h1{font-size:17px;margin:0 0 8px}
+fieldset{border:1px solid #cfd6de;border-radius:6px;margin:0 0 10px;padding:8px}
+legend{font-weight:bold;font-size:13px;padding:0 4px}
+label{display:block;font-size:12px;margin:6px 0 2px;color:#455}
+input[type=text],input[type=number],textarea,select{width:100%;padding:5px;border:1px solid #b9c2cc;border-radius:4px;font:13px Arial}
+textarea{resize:vertical;min-height:54px}
+button{padding:6px 9px;margin:2px 2px 2px 0;border:1px solid #8a97a6;border-radius:4px;background:#f3f5f8;cursor:pointer;font-size:12px}
+button:hover{background:#e1e7ee}
+button.pri{background:#1f6feb;color:#fff;border-color:#1f6feb}
+svg{background:#fff;border:1px solid #cfd6de;width:100%;max-width:1100px;height:auto;display:block;touch-action:none;user-select:none}
+.hint{font-size:11.5px;color:#667;line-height:1.4}
+.row{display:flex;gap:6px}.row>*{flex:1}
+</style></head><body>
+<div id="side">
+<h1>Атлас паттернов — редактор схемы</h1>
+<fieldset><legend>Заголовок</legend>
+<label>Название паттерна</label><input type="text" id="f_title">
+<label>Подзаголовок (инструмент, ТФ, дата)</label><input type="text" id="f_sub">
+</fieldset>
+<fieldset><legend>Скрин-подложка</legend>
+<input type="file" id="f_bg" accept="image/*">
+<div class="hint">Можно также вставить скрин из буфера (Ctrl+V) или перетащить файл на схему.</div>
+<label>Растянуть на</label><select id="f_bgMode"><option value="price">только график цены</option><option value="all">цена + объём + дельта</option></select>
+<label>Прозрачность подложки: <span id="opv"></span></label><input type="range" id="f_bgOp" min="0" max="1" step="0.05">
+<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="f_bgExport"> оставлять подложку при экспорте</label>
+<button id="b_bgDel">Убрать подложку</button>
+</fieldset>
+<fieldset><legend>График цены</legend>
+<div class="hint">Клик по пустому месту — новая точка. Тяните точку мышью. Двойной клик / правый клик по точке — удалить.</div>
+<label>Подпись панели</label><input type="text" id="t_price">
+<button id="b_addText">+ Текстовая метка</button><button id="b_addLevel">+ Уровень</button><button id="b_clrPrice">Очистить линию</button>
+<div class="hint">Метки и уровни: тянуть — переместить, двойной клик — изменить текст, правый клик — удалить.</div>
+</fieldset>
+<fieldset><legend>Объём и дельта</legend>
+<div class="hint">Тяните столбцы мышью прямо на схеме (можно «рисовать», ведя мышь по нескольким столбцам). Либо введите значения ниже.</div>
+<label>Количество столбцов</label><input type="number" id="f_n" min="2" max="120">
+<div class="row"><div><label>Подпись объёма</label><input type="text" id="t_vol"></div><div><label>Подпись дельты</label><input type="text" id="t_delta"></div></div>
+<label>Объём, 0…100 (через пробел)</label><textarea id="f_vol"></textarea>
+<label>Дельта, −100…100 (через пробел)</label><textarea id="f_delta"></textarea>
+<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="f_volColor"> красить объём по знаку дельты</label>
+</fieldset>
+<fieldset><legend>Комментарии</legend>
+<label>К графику цены</label><textarea id="c_price" rows="5"></textarea>
+<label>К объёму</label><textarea id="c_vol"></textarea>
+<label>К дельте</label><textarea id="c_delta"></textarea>
+<label>Общий вывод / правила входа</label><textarea id="c_total" rows="4"></textarea>
+</fieldset>
+<fieldset><legend>Файл</legend>
+<button class="pri" id="b_png">Экспорт PNG</button><button id="b_svg">Экспорт SVG</button><br>
+<button id="b_save">Сохранить проект (JSON)</button><button id="b_load">Открыть проект</button><input type="file" id="f_load" accept=".json" style="display:none">
+<button id="b_reset">Новая схема</button>
+<div class="hint">Изменения автоматически сохраняются в браузере.</div>
+</fieldset>
+</div>
+<div id="main"><svg id="svg" viewBox="0 0 1100 880" xmlns="http://www.w3.org/2000/svg"></svg></div>
+<script>
+const $=id=>document.getElementById(id), svg=$('svg');
+const P={x:60,y:70,w:700,h:340},V={x:60,y:440,w:700,h:120},D={x:60,y:590,w:700,h:120};
+const CB={price:{x:790,y:70,w:290,h:340},vol:{x:790,y:440,w:290,h:120},delta:{x:790,y:590,w:290,h:120},total:{x:60,y:740,w:1020,h:120}};
+const CT={price:'Комментарий: цена',vol:'Комментарий: объём',delta:'Комментарий: дельта',total:'Вывод / правила'};
+function def(){const n=24,vol=[],delta=[];for(let i=0;i<n;i++){vol.push(+(0.25+0.6*Math.abs(Math.sin(i*0.7))).toFixed(2));delta.push(+(0.7*Math.sin(i*0.9+1)).toFixed(2));}
+return{title:'Название паттерна',sub:'Инструмент · таймфрейм · дата',n,vol,delta,volColor:false,
+price:[{x:.03,y:.3},{x:.2,y:.7},{x:.35,y:.45},{x:.5,y:.8},{x:.62,y:.5},{x:.8,y:.55},{x:.97,y:.15}],
+notes:[{t:'level',x:.5,y:.82,text:'Уровень поддержки'},{t:'text',x:.5,y:.9,text:'Ложный пробой'}],
+com:{price:'',vol:'',delta:'',total:''},ttl:{price:'Цена',vol:'Объём',delta:'Дельта'},bg:null,bgOp:.5,bgMode:'price',bgExport:false}}
+let s;try{s=Object.assign(def(),JSON.parse(localStorage.getItem('atlasSchema')||'null')||{})}catch(e){s=def()}
+const esc=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const mc=document.createElement('canvas').getContext('2d');
+function wrap(text,maxW,font){mc.font=font;const out=[];for(const par of String(text).split('\n')){let line='';for(let w of par.split(' ')){while(mc.measureText(w).width>maxW){let k=w.length;while(k>1&&mc.measureText(w.slice(0,k)).width>maxW)k--;if(line){out.push(line);line=''}out.push(w.slice(0,k));w=w.slice(k)}
+const t=line?line+' '+w:w;if(mc.measureText(t).width>maxW&&line){out.push(line);line=w}else line=t}out.push(line)}return out}
+function panel(R,title){let g=`<rect x="${R.x}" y="${R.y}" width="${R.w}" height="${R.h}" fill="#fbfcfd" stroke="#8a97a6"/>`;
+for(let i=1;i<4;i++)g+=`<line x1="${R.x}" x2="${R.x+R.w}" y1="${R.y+R.h*i/4}" y2="${R.y+R.h*i/4}" stroke="#e3e8ee"/>`;
+g+=`<text x="${R.x-10}" y="${R.y+R.h/2}" transform="rotate(-90 ${R.x-10} ${R.y+R.h/2})" text-anchor="middle" font-size="14" font-weight="bold" fill="#33475b">${esc(title)}</text>`;return g}
+function render(){let h=`<rect width="1100" height="880" fill="#fff"/>`;
+h+=`<text x="60" y="34" font-size="24" font-weight="bold" fill="#14202b">${esc(s.title)}</text><text x="60" y="56" font-size="14" fill="#5b6b7b">${esc(s.sub)}</text>`;
+h+=panel(P,s.ttl.price)+panel(V,s.ttl.vol)+panel(D,s.ttl.delta);
+if(s.bg){const R=s.bgMode=='all'?{x:P.x,y:P.y,w:P.w,h:D.y+D.h-P.y}:P;h+=`<image class="bg" href="${s.bg}" x="${R.x}" y="${R.y}" width="${R.w}" height="${R.h}" preserveAspectRatio="none" opacity="${s.bgOp}" pointer-events="none"/>`}
+// volume
+const bw=V.w/s.n;for(let i=0;i<s.n;i++){const v=s.vol[i]||0,d=s.delta[i]||0;const col=s.volColor?(d>=0?'#2e9e5b':'#d64545'):'#4a7fc1';
+h+=`<rect x="${(V.x+i*bw+bw*.12).toFixed(1)}" y="${(V.y+V.h*(1-v)).toFixed(1)}" width="${(bw*.76).toFixed(1)}" height="${(V.h*v).toFixed(1)}" fill="${col}" fill-opacity=".85"/>`;
+const dh=Math.abs(d)*D.h/2,dy=d>=0?D.y+D.h/2-dh:D.y+D.h/2;
+h+=`<rect x="${(D.x+i*bw+bw*.12).toFixed(1)}" y="${dy.toFixed(1)}" width="${(bw*.76).toFixed(1)}" height="${dh.toFixed(1)}" fill="${d>=0?'#2e9e5b':'#d64545'}" fill-opacity=".85"/>`}
+h+=`<line x1="${D.x}" x2="${D.x+D.w}" y1="${D.y+D.h/2}" y2="${D.y+D.h/2}" stroke="#33475b"/>`;
+// notes
+s.notes.forEach((n,i)=>{const x=P.x+n.x*P.w,y=P.y+n.y*P.h;if(n.t=='level'){h+=`<g data-note="${i}" style="cursor:ns-resize"><line x1="${P.x}" x2="${P.x+P.w}" y1="${y}" y2="${y}" stroke="#c77d00" stroke-width="1.5" stroke-dasharray="7 4"/><line x1="${P.x}" x2="${P.x+P.w}" y1="${y}" y2="${y}" stroke="transparent" stroke-width="12"/><text x="${P.x+P.w-6}" y="${y-5}" text-anchor="end" font-size="12" fill="#a66300">${esc(n.text)}</text></g>`}});
+// price
+const pts=s.price.map(p=>[(P.x+p.x*P.w).toFixed(1),(P.y+p.y*P.h).toFixed(1)]);
+if(pts.length>1)h+=`<polyline points="${pts.map(p=>p.join(',')).join(' ')}" fill="none" stroke="#14202b" stroke-width="2.5" stroke-linejoin="round" pointer-events="none"/>`;
+pts.forEach((p,i)=>h+=`<circle class="ui" data-pt="${i}" cx="${p[0]}" cy="${p[1]}" r="6" fill="#fff" stroke="#1f6feb" stroke-width="2" style="cursor:move"/>`);
+s.notes.forEach((n,i)=>{if(n.t=='text'){const x=P.x+n.x*P.w,y=P.y+n.y*P.h;mc.font='bold 13px Arial';const w=mc.measureText(n.text).width+12;
+h+=`<g data-note="${i}" style="cursor:move"><rect x="${x-w/2}" y="${y-11}" width="${w}" height="20" rx="4" fill="#fff8d6" stroke="#c9a800"/><text x="${x}" y="${y+4}" text-anchor="middle" font-size="13" font-weight="bold" fill="#3d3300">${esc(n.text)}</text></g>`}});
+// comments
+for(const k in CB){const R=CB[k];h+=`<g data-com="${k}" style="cursor:text"><rect x="${R.x}" y="${R.y}" width="${R.w}" height="${R.h}" fill="#f6f8fa" stroke="#8a97a6" rx="4"/><text x="${R.x+10}" y="${R.y+18}" font-size="12" font-weight="bold" fill="#5b6b7b">${CT[k]}</text>`;
+const txt=s.com[k];if(!txt)h+=`<text class="ui" x="${R.x+10}" y="${R.y+40}" font-size="12" font-style="italic" fill="#a3adb8">нажмите, чтобы написать комментарий…</text>`;
+else{const lines=wrap(txt,R.w-20,'13px Arial'),max=Math.floor((R.h-30)/17);lines.slice(0,max).forEach((l,j)=>h+=`<text x="${R.x+10}" y="${R.y+40+j*17}" font-size="13" fill="#14202b" xml:space="preserve">${esc(j==max-1&&lines.length>max?l+' …':l)}</text>`)}h+='</g>'}
+svg.innerHTML=h;try{localStorage.setItem('atlasSchema',JSON.stringify(s))}catch(e){}}
+function syncForm(){$('f_title').value=s.title;$('f_sub').value=s.sub;$('f_n').value=s.n;$('f_bgOp').value=s.bgOp;$('opv').textContent=Math.round(s.bgOp*100)+'%';$('f_bgMode').value=s.bgMode;$('f_bgExport').checked=s.bgExport;$('f_volColor').checked=s.volColor;
+for(const k of['price','vol','delta']){$('t_'+k).value=s.ttl[k]}for(const k in CB)$('c_'+k).value=s.com[k];syncNums()}
+function syncNums(){if(document.activeElement!=$('f_vol'))$('f_vol').value=s.vol.map(v=>Math.round(v*100)).join(' ');if(document.activeElement!=$('f_delta'))$('f_delta').value=s.delta.map(v=>Math.round(v*100)).join(' ')}
+const bind=(id,fn)=>$(id).addEventListener('input',e=>{fn(e.target);render()});
+bind('f_title',t=>s.title=t.value);bind('f_sub',t=>s.sub=t.value);
+bind('f_bgOp',t=>{s.bgOp=+t.value;$('opv').textContent=Math.round(s.bgOp*100)+'%'});bind('f_bgMode',t=>s.bgMode=t.value);bind('f_bgExport',t=>s.bgExport=t.checked);bind('f_volColor',t=>s.volColor=t.checked);
+for(const k of['price','vol','delta'])bind('t_'+k,t=>s.ttl[k]=t.value);for(const k in CB)bind('c_'+k,t=>s.com[k]=t.value);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function setN(n){n=clamp(Math.round(n)||2,2,120);s.n=n;while(s.vol.length<n)s.vol.push(.3);while(s.delta.length<n)s.delta.push(0);s.vol.length=n;s.delta.length=n}
+bind('f_n',t=>{if(t.value){setN(+t.value);syncNums()}});
+const parse=(str,lo)=>str.trim().split(/[\s;,]+/).filter(x=>x!=='').map(x=>clamp((parseFloat(x.replace(',','.'))||0)/100,lo,1));
+bind('f_vol',t=>{const a=parse(t.value,0);if(a.length>=2){s.vol=a;setN(a.length);$('f_n').value=s.n;syncNums()}});
+bind('f_delta',t=>{const a=parse(t.value,-1);if(a.length>=2){s.delta=a;setN(a.length);$('f_n').value=s.n;syncNums()}});
+function loadBg(file){if(!file)return;const r=new FileReader();r.onload=()=>{s.bg=r.result;render()};r.readAsDataURL(file)}
+$('f_bg').onchange=e=>loadBg(e.target.files[0]);
+document.addEventListener('paste',e=>{for(const it of e.clipboardData.items)if(it.type.startsWith('image/')){loadBg(it.getAsFile());e.preventDefault()}});
+svg.addEventListener('dragover',e=>e.preventDefault());svg.addEventListener('drop',e=>{e.preventDefault();loadBg(e.dataTransfer.files[0])});
+$('b_bgDel').onclick=()=>{s.bg=null;$('f_bg').value='';render()};
+$('b_addText').onclick=()=>{const t=prompt('Текст метки:','Метка');if(t){s.notes.push({t:'text',x:.5,y:.1,text:t});render()}};
+$('b_addLevel').onclick=()=>{const t=prompt('Подпись уровня:','Уровень');if(t!==null){s.notes.push({t:'level',x:.5,y:.5,text:t});render()}};
+$('b_clrPrice').onclick=()=>{if(confirm('Удалить все точки линии цены?')){s.price=[];render()}};
+// pointer interaction
+function pos(e){const m=svg.getScreenCTM().inverse();return{x:e.clientX*m.a+m.e,y:e.clientY*m.d+m.f}}
+const inR=(p,R)=>p.x>=R.x&&p.x<=R.x+R.w&&p.y>=R.y&&p.y<=R.y+R.h;
+let drag=null;
+function applyBar(p,kind){const R=kind=='vol'?V:D,i=clamp(Math.floor((p.x-R.x)/(R.w/s.n)),0,s.n-1);
+if(kind=='vol')s.vol[i]=+clamp(1-(p.y-R.y)/R.h,0,1).toFixed(2);else s.delta[i]=+clamp(1-2*(p.y-R.y)/R.h,-1,1).toFixed(2)}
+svg.addEventListener('pointerdown',e=>{if(e.button!=0)return;const p=pos(e),t=e.target,ng=t.closest('[data-note]'),cg=t.closest('[data-com]');
+if(t.dataset.pt!==undefined)drag={k:'pt',o:s.price[+t.dataset.pt]};
+else if(ng)drag={k:'note',o:s.notes[+ng.dataset.note]};
+else if(cg){e.preventDefault();const ta=$('c_'+cg.dataset.com);ta.scrollIntoView({block:'center'});ta.focus();return}
+else if(inR(p,P)){const o={x:(p.x-P.x)/P.w,y:(p.y-P.y)/P.h};s.price.push(o);s.price.sort((a,b)=>a.x-b.x);drag={k:'pt',o}}
+else if(inR(p,V)){drag={k:'vol'};applyBar(p,'vol')}
+else if(inR(p,D)){drag={k:'delta'};applyBar(p,'delta')}
+if(drag){svg.setPointerCapture(e.pointerId);e.preventDefault();render();syncNums()}});
+svg.addEventListener('pointermove',e=>{if(!drag)return;const p=pos(e);
+if(drag.k=='pt'||drag.k=='note'){drag.o.x=clamp((p.x-P.x)/P.w,0,1);drag.o.y=clamp((p.y-P.y)/P.h,0,1);if(drag.k=='pt')s.price.sort((a,b)=>a.x-b.x)}
+else applyBar(p,drag.k);render();syncNums()});
+const end=()=>{drag=null};svg.addEventListener('pointerup',end);svg.addEventListener('pointercancel',end);
+function removeAt(e){const t=e.target,ng=t.closest('[data-note]');if(t.dataset.pt!==undefined){s.price.splice(+t.dataset.pt,1);render();return true}
+if(ng&&e.type=='contextmenu'){s.notes.splice(+ng.dataset.note,1);render();return true}
+if(ng){const n=s.notes[+ng.dataset.note],v=prompt('Текст:',n.text);if(v!==null){n.text=v;render()}return true}}
+svg.addEventListener('dblclick',e=>{removeAt(e)});svg.addEventListener('contextmenu',e=>{if(removeAt(e))e.preventDefault()});
+// export
+function cleanSvg(){const c=svg.cloneNode(true);c.querySelectorAll('.ui').forEach(n=>n.remove());if(!s.bgExport)c.querySelectorAll('.bg').forEach(n=>n.remove());c.setAttribute('width',1100);c.setAttribute('height',880);c.setAttribute('font-family','Arial, Helvetica, sans-serif');c.removeAttribute('id');return new XMLSerializer().serializeToString(c)}
+function dl(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
+const fname=()=>(s.title||'schema').replace(/[^\wа-яА-ЯёЁ-]+/g,'_');
+$('b_svg').onclick=()=>dl(new Blob([cleanSvg()],{type:'image/svg+xml'}),fname()+'.svg');
+$('b_png').onclick=()=>{const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=2200;c.height=1760;const x=c.getContext('2d');x.drawImage(img,0,0,2200,1760);c.toBlob(b=>dl(b,fname()+'.png'),'image/png')};
+img.onerror=()=>alert('Не удалось создать PNG — используйте экспорт SVG.');img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(cleanSvg())};
+$('b_save').onclick=()=>dl(new Blob([JSON.stringify(s)],{type:'application/json'}),fname()+'.json');
+$('b_load').onclick=()=>$('f_load').click();
+$('f_load').onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{try{s=Object.assign(def(),JSON.parse(r.result));setN(s.n);syncForm();render()}catch(err){alert('Не удалось прочитать файл проекта')}};r.readAsText(f);e.target.value=''};
+$('b_reset').onclick=()=>{if(confirm('Начать новую схему? Текущая будет сброшена.')){s=def();syncForm();render()}};
+svg.setAttribute('font-family','Arial, Helvetica, sans-serif');setN(s.n);syncForm();render();
+</script></body></html>

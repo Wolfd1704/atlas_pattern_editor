@@ -1,0 +1,50 @@
+//@version=6
+// Atlas Delta Export — один столбец delta для выгрузки CSV из TradingView.
+//
+// Зачем: штатный индикатор TradingView даёт CSV с длинными заголовками вида
+// "Volume Delta (Макс." и несколькими колонками. Этот скрипт повторяет ту же
+// расчётную дельту (через ta.requestVolumeDelta) и выводит ровно один plot
+// с заголовком "delta". В CSV получится чистый набор:
+// time, open, high, low, close, volume, delta
+//
+// Как пользоваться:
+//   1. Добавьте индикатор на каждый из ~20 графиков (можно сохранить как шаблон).
+//   2. Меню графика → "Экспорт данных графика" / Export chart data → CSV.
+//   3. В редакторе "Атлас паттернов V3" импортируйте CSV (по одному или пакетно).
+//   4. В разделе "Период паттерна" выберите начало/конец или количество баров.
+//
+// Важно: дельта здесь такая же расчётная, как у вашего скрипта Volume Delta,
+// а не "встроенная" дельта из другого индикатора. Pine не умеет сам сохранять
+// файл, поэтому экспорт остаётся штатным.
+
+indicator("Atlas Delta Export", format = format.volume, overlay = false)
+
+import TradingView/ta/8
+
+lowerTimeframeTooltip = "Младший таймфрейм для оценки покупок и продаж. По умолчанию выбирается автоматически: 1S для секундных графиков, 1 для интрадей, 5 для дневных, иначе 60. Более высокий таймфрейм даёт больше истории, но меньшую точность."
+
+useCustomTimeframeInput = input.bool(false, "Использовать свой таймфрейм", tooltip = lowerTimeframeTooltip)
+lowerTimeframeInput = input.timeframe("1", "Таймфрейм", active = useCustomTimeframeInput)
+
+var lowerTimeframe = switch
+    useCustomTimeframeInput => lowerTimeframeInput
+    timeframe.isseconds     => "1S"
+    timeframe.isintraday    => "1"
+    timeframe.isdaily       => "5"
+    => "60"
+
+[openVolume, maxVolume, minVolume, lastVolume] = ta.requestVolumeDelta(lowerTimeframe)
+
+// Единственный plot. Именно его заголовок попадёт в CSV как "delta".
+// Цвет не важен для выгрузки: важны значения.
+deltaColor = lastVolume > 0 ? color.new(color.teal, 0) : color.new(color.red, 0)
+plot(lastVolume, title = "delta", color = deltaColor, linewidth = 1)
+
+hline(0, "zero", color = color.new(color.gray, 60))
+
+// Диагностика: если у символа нет объёма, TradeView покажет ошибку,
+// а не тихо выгрузит нули.
+var cumVol = 0.
+cumVol += nz(volume)
+if barstate.islast and cumVol == 0
+    runtime.error("The data vendor doesn't provide volume data for this symbol.")
