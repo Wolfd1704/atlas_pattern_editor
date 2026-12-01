@@ -3,6 +3,8 @@
 Офлайн-редактор паттернов по CSV из TradingView. Один HTML-файл, без установки,
 сборки и интернета.
 
+Репозиторий: <https://github.com/Wolfd1704/atlas_pattern_editor>
+
 ## Быстрый старт
 
 1. Открыть `atlas_pattern_editor_v3.html` в Chrome или Edge.
